@@ -5,23 +5,31 @@ on:
   schedule:
     - cron: '0 0-12 * * *'
 
+concurrency:
+  group: fetch-bluesky-feed
+  cancel-in-progress: false
+
 jobs:
   fetch:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
-      pages: write
-      id-token: write
+      pages: read
 
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      deployment: false
+
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
       - name: Configure Pages
+        id: pages
         uses: actions/configure-pages@v6
 
       - name: Setup Go
@@ -29,28 +37,40 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Restore state from Pages
+      - name: Restore previous state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: |
-          set -e
-
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          repo="${GITHUB_REPOSITORY#*/}"
-          repo="${repo,,}"
-
-          if [ "$repo" = "$owner.github.io" ]; then
-            pages_url="https://${owner}.github.io"
-          else
-            pages_url="https://${owner}.github.io/${repo}"
+          # A previous run may have sent notifications before its Pages deployment failed.
+          # Its uploaded state is newer than the state served by Pages in that case.
+          artifact_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" |
+            jq -rs --arg branch "$GITHUB_REF_NAME" --argjson repo "$GITHUB_REPOSITORY_ID" '
+              [.[].artifacts[] | select(.expired == false and
+                (.name == "github-pages" or (.name | startswith("bsky2other-pages-"))) and
+                .workflow_run.head_branch == $branch and .workflow_run.head_repository_id == $repo)]
+              | max_by([.created_at, .id]) | .id // empty
+            ')
+          if [ -n "$artifact_id" ]; then
+            archive="$RUNNER_TEMP/previous-pages.zip"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$archive"
+            files=$(unzip -p "$archive" artifact.tar | tar -tf -)
+            if grep -Fxq './state.json' <<< "$files"; then
+              unzip -p "$archive" artifact.tar | tar -xOf - ./state.json > state.json
+              echo "Restored state from artifact $artifact_id"
+              exit 0
+            fi
           fi
-          state_url="${pages_url}/state.json"
 
-          if curl -fsSL "$state_url" -o state.json.tmp; then
-            mv state.json.tmp state.json
-            echo "Restored state from $state_url"
-          else
-            rm -f state.json.tmp
-            echo "No previous state found at $state_url"
-          fi
+          state_url="${PAGES_URL%/}/state.json"
+          status=$(curl --silent --show-error --location --retry 3 --max-time 30 \
+            --output state.json.tmp --write-out '%{http_code}' "$state_url")
+          case "$status" in
+            200) mv state.json.tmp state.json ;;
+            404) echo "No previous state found at $state_url" ;;
+            *) echo "Could not restore state from $state_url (HTTP $status)" >&2; exit 1 ;;
+          esac
 
       - name: Fetch latest post
         env:
@@ -61,18 +81,49 @@ jobs:
         run: go run .
 
       - name: Prepare Pages artifact
+        id: artifact
         run: |
-          set -e
-
           mkdir -p public
-          [ -f state.json ] && cp state.json public/state.json
-          [ -f posts.json ] && cp posts.json public/posts.json
+          cp posts.json public/posts.json
+          if [ -f state.json ]; then
+            cp state.json public/state.json
+          fi
+          echo "name=bsky2other-pages-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ steps.artifact.outputs.name }}
           path: public
+          retention-days: 7
 
+  deploy:
+    needs: fetch
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+        with:
+          artifact_name: ${{ needs.fetch.outputs.artifact_name }}
+
+      # The artifact service can briefly return an empty list after a successful upload.
+      - name: Wait before retrying Pages deployment
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 10
+
+      - name: Retry GitHub Pages deployment
+        if: steps.deployment.outcome == 'failure'
+        id: retry
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.fetch.outputs.artifact_name }}
